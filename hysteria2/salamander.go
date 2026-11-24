@@ -16,6 +16,33 @@ const salamanderSaltLen = 8
 
 const ObfsTypeSalamander = "salamander"
 
+type SalamanderCodec struct {
+	password []byte
+}
+
+func NewSalamanderCodec(password []byte) *SalamanderCodec {
+	return &SalamanderCodec{password: password[:len(password):len(password)]}
+}
+
+func (c *SalamanderCodec) Encode(b []byte, write func(datagram []byte) error) error {
+	buffer := buf.NewSize(salamanderSaltLen + len(b))
+	defer buffer.Release()
+	salt := buffer.WriteRandom(salamanderSaltLen)
+	key := blake2b.Sum256(append(c.password, salt...))
+	salamanderXOR(buffer.Extend(len(b)), b, &key, 0)
+	return write(buffer.Bytes())
+}
+
+func (c *SalamanderCodec) Decode(b []byte, _ net.Addr) ([]byte, bool) {
+	if len(b) <= salamanderSaltLen {
+		return nil, false
+	}
+	key := blake2b.Sum256(append(c.password, b[:salamanderSaltLen]...))
+	data := b[salamanderSaltLen:]
+	salamanderXOR(data, data, &key, 0)
+	return data, true
+}
+
 func salamanderXOR(dst, src []byte, key *[blake2b.Size256]byte, keyOffset int) int {
 	for len(src) > 0 {
 		n := subtle.XORBytes(dst, src, key[keyOffset:])
