@@ -141,7 +141,10 @@ func (p *ServerPuncher) Respond(ctx context.Context, attemptID string, peerAddre
 		select {
 		case event := <-eventCh:
 			if event.Type == PunchHello {
-				sendPunchPacket(p.conn, event.From, PunchAck, metadata)
+				packet, encodeErr := EncodePunchPacket(PunchAck, metadata)
+				if encodeErr == nil {
+					_, _ = p.conn.WritePacket(packet, net.UDPAddrFromAddrPort(event.From), event.PacketInfo)
+				}
 			}
 			return PunchResult{PeerAddr: event.From, Type: event.Type}, nil
 		case <-ticker.C:
