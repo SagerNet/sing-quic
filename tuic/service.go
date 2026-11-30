@@ -110,7 +110,7 @@ func (s *Service[U]) UpdateUsers(userList []U, uuidList [][16]byte, passwordList
 
 func (s *Service[U]) Start(conn net.PacketConn) error {
 	if !s.quicConfig.Allow0RTT {
-		listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig)
+		listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig, qtls.ListenOptions{})
 		if err != nil {
 			return err
 		}
@@ -130,7 +130,7 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 			}
 		}()
 	} else {
-		listener, err := qtls.ListenEarly(conn, s.tlsConfig, s.quicConfig)
+		listener, err := qtls.ListenEarly(conn, s.tlsConfig, s.quicConfig, qtls.ListenOptions{})
 		if err != nil {
 			return err
 		}
