@@ -27,15 +27,23 @@ type QUICOptions struct {
 }
 
 type Config interface {
-	Dial(ctx context.Context, conn net.Conn, config *quic.Config) (*quic.Conn, error)
-	DialEarly(ctx context.Context, conn net.Conn, config *quic.Config) (*quic.Conn, error)
-	CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, quicConfig *quic.Config) http.RoundTripper
-	CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, quicConfig *quic.Config) http.RoundTripper
+	Dial(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error)
+	DialEarly(ctx context.Context, conn net.Conn, config *quic.Config, codec quic.PacketCodec) (*quic.Conn, error)
+	CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, quicConfig *quic.Config, codec quic.PacketCodec) http.RoundTripper
+	CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, quicConfig *quic.Config, codec quic.PacketCodec) http.RoundTripper
+}
+
+type ListenOptions struct {
+	DisableVersionNegotiationPackets bool
+	StatelessReset                   bool
+	PacketCodec                      quic.PacketCodec
+	PacketInterceptor                func(b []byte, addr net.Addr, info quic.PacketInfo) bool
+	Transport                        **quic.Transport
 }
 
 type ServerConfig interface {
-	Listen(conn net.PacketConn, config *quic.Config) (Listener, error)
-	ListenEarly(conn net.PacketConn, config *quic.Config) (EarlyListener, error)
+	Listen(conn net.PacketConn, config *quic.Config, options ListenOptions) (Listener, error)
+	ListenEarly(conn net.PacketConn, config *quic.Config, options ListenOptions) (EarlyListener, error)
 	ConfigureHTTP3()
 }
 
@@ -89,17 +97,20 @@ func SetDesiredBufferSizes(conn any) {
 	quic.SetDesiredBufferSizes(rawConn)
 }
 
-var _ quic.IOActivityConn = (*syscallConn)(nil)
+var (
+	_ quic.IOActivityConn = (*syscallConn)(nil)
+	_ quic.IOActivityConn = (*syscallPacketConn)(nil)
+)
 
 type syscallConn struct {
 	net.Conn
-	socket  syscall.Conn
+	rawConn syscall.RawConn
 	onRead  func(size int)
 	onWrite func(size int)
 }
 
 func (c *syscallConn) SyscallConn() (syscall.RawConn, error) {
-	return c.socket.SyscallConn()
+	return c.rawConn, nil
 }
 
 func (c *syscallConn) IOActivityFuncs() (onRead func(size int), onWrite func(size int)) {
@@ -118,20 +129,129 @@ func (c *syscallConn) WriterReplaceable() bool {
 	return true
 }
 
+type nonSyscallConn struct {
+	net.Conn
+}
+
+func (c nonSyscallConn) Upstream() any {
+	return c.Conn
+}
+
+type syscallPacketConn struct {
+	net.PacketConn
+	rawConn syscall.RawConn
+	onRead  func(size int)
+	onWrite func(size int)
+}
+
+func (c *syscallPacketConn) SyscallConn() (syscall.RawConn, error) {
+	return c.rawConn, nil
+}
+
+func (c *syscallPacketConn) IOActivityFuncs() (onRead func(size int), onWrite func(size int)) {
+	return c.onRead, c.onWrite
+}
+
+func (c *syscallPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *syscallPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *syscallPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+type nonSyscallPacketConn struct {
+	net.PacketConn
+}
+
+func (c nonSyscallPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
 func withSyscallConn(conn net.Conn) net.Conn {
 	reader, readCounters := N.UnwrapCountReader(conn, nil)
 	socket, isSyscallConn := reader.(syscall.Conn)
 	if !isSyscallConn {
-		SetDesiredBufferSizes(conn)
+		if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+			return nonSyscallConn{Conn: conn}
+		}
 		return conn
 	}
-	_, writeCounters := N.UnwrapCountWriter(conn, nil)
+	writer, writeCounters := N.UnwrapCountWriter(conn, nil)
+	if any(writer) != any(reader) {
+		if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+			return nonSyscallConn{Conn: conn}
+		}
+		return conn
+	}
+	rawConn, err := socket.SyscallConn()
+	if err != nil {
+		if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+			return nonSyscallConn{Conn: conn}
+		}
+		return conn
+	}
+	if len(readCounters) == 0 && len(writeCounters) == 0 {
+		if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+			return conn
+		}
+	}
 	return &syscallConn{
 		Conn:    conn,
-		socket:  socket,
+		rawConn: rawConn,
 		onRead:  activityFunc(readCounters),
 		onWrite: activityFunc(writeCounters),
 	}
+}
+
+func withSyscallPacketConn(conn net.PacketConn) net.PacketConn {
+	if packetConn, isPacketConn := conn.(N.PacketConn); isPacketConn {
+		reader, readCounters := N.UnwrapCountPacketReader(packetConn, nil)
+		socket, isSyscallConn := reader.(syscall.Conn)
+		if !isSyscallConn {
+			if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+				return nonSyscallPacketConn{PacketConn: conn}
+			}
+			return conn
+		}
+		writer, writeCounters := N.UnwrapCountPacketWriter(packetConn, nil)
+		if any(writer) != any(reader) {
+			if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+				return nonSyscallPacketConn{PacketConn: conn}
+			}
+			return conn
+		}
+		rawConn, err := socket.SyscallConn()
+		if err != nil {
+			if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+				return nonSyscallPacketConn{PacketConn: conn}
+			}
+			return conn
+		}
+		if len(readCounters) == 0 && len(writeCounters) == 0 {
+			if _, implementsSyscall := conn.(syscall.Conn); implementsSyscall {
+				return conn
+			}
+		}
+		return &syscallPacketConn{
+			PacketConn: conn,
+			rawConn:    rawConn,
+			onRead:     activityFunc(readCounters),
+			onWrite:    activityFunc(writeCounters),
+		}
+	}
+	socket, isSyscallConn := conn.(syscall.Conn)
+	if !isSyscallConn {
+		return conn
+	}
+	if _, err := socket.SyscallConn(); err != nil {
+		return nonSyscallPacketConn{PacketConn: conn}
+	}
+	return conn
 }
 
 func activityFunc(counters []N.CountFunc) func(size int) {
@@ -159,42 +279,94 @@ func quicConfigWithHandshakeTimeout(quicConfig *quic.Config, handshakeTimeout ti
 	return quicConfig
 }
 
-func Dial(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+func DialTransport(ctx context.Context, conn net.PacketConn, remoteAddr net.Addr, tlsConfig *tls.Config, quicConfig *quic.Config, codec quic.PacketCodec, early bool) (*quic.Conn, error) {
+	transport := &quic.Transport{
+		Conn:        conn,
+		PacketCodec: codec,
+	}
+	transport.SetSingleUse(true)
+	if quicConfig != nil && quicConfig.ChromeParrot {
+		transport.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}
+	}
+	var (
+		quicConn *quic.Conn
+		err      error
+	)
+	if early {
+		quicConn, err = transport.DialEarly(ctx, remoteAddr, tlsConfig, quicConfig)
+	} else {
+		quicConn, err = transport.Dial(ctx, remoteAddr, tlsConfig, quicConfig)
+	}
+	if err != nil {
+		_ = transport.Close()
+		return nil, err
+	}
+	return quicConn, nil
+}
+
+func Dial(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
 	conn = withSyscallConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		quicConn, err := quicTLSConfig.Dial(ctx, conn, quicConfig)
+		quicConn, err := quicTLSConfig.Dial(ctx, conn, quicConfig, codec)
 		return quicConn, WrapError(err)
 	}
 	tlsConfig, err := config.STDConfig()
 	if err != nil {
 		return nil, err
 	}
-	quicConn, err := quic.DialConn(ctx, conn, tlsConfig, quicConfig)
+	quicConn, err := DialTransport(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, quicConfig, codec, false)
 	return quicConn, WrapError(err)
 }
 
-func DialEarly(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config) (*quic.Conn, error) {
+func DialEarly(ctx context.Context, conn net.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (*quic.Conn, error) {
 	conn = withSyscallConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		quicConn, err := quicTLSConfig.DialEarly(ctx, conn, quicConfig)
+		quicConn, err := quicTLSConfig.DialEarly(ctx, conn, quicConfig, codec)
 		return quicConn, WrapError(err)
 	}
 	tlsConfig, err := config.STDConfig()
 	if err != nil {
 		return nil, err
 	}
-	quicConn, err := quic.DialEarlyConn(ctx, conn, tlsConfig, quicConfig)
+	quicConn, err := DialTransport(ctx, quic.WrapConnected(conn), conn.RemoteAddr(), tlsConfig, quicConfig, codec, true)
 	return quicConn, WrapError(err)
 }
 
-func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config) (http.RoundTripper, error) {
+func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (http.RoundTripper, error) {
 	conn = withSyscallConn(conn)
 	handshakeTimeout := config.HandshakeTimeout()
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, handshakeTimeout)
 	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		return quicTLSConfig.CreateTransport(conn, quicConnPtr, quicConfig), nil
+		return quicTLSConfig.CreateTransport(conn, quicConnPtr, quicConfig, codec), nil
+	}
+	tlsConfig, err := config.STDConfig()
+	if err != nil {
+		return nil, err
+	}
+	packetConn := quic.WrapConnected(conn)
+	return &http3.Transport{
+		TLSClientConfig: tlsConfig,
+		QUICConfig:      quicConfig,
+		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
+			quicConn, err := DialTransport(ctx, packetConn, conn.RemoteAddr(), tlsCfg, cfg, codec, true)
+			if err != nil {
+				return nil, WrapError(err)
+			}
+			*quicConnPtr = quicConn
+			return quicConn, nil
+		},
+	}, nil
+}
+
+func CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config, codec quic.PacketCodec) (http.RoundTripper, error) {
+	conn = withSyscallPacketConn(conn)
+	handshakeTimeout := config.HandshakeTimeout()
+	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, handshakeTimeout)
+	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
+		return quicTLSConfig.CreatePacketTransport(conn, remoteAddr, quicConnPtr, quicConfig, codec), nil
 	}
 	tlsConfig, err := config.STDConfig()
 	if err != nil {
@@ -205,7 +377,7 @@ func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
-			quicConn, err := quic.DialEarlyConn(ctx, conn, tlsCfg, cfg)
+			quicConn, err := DialTransport(ctx, conn, remoteAddr, tlsCfg, cfg, codec, true)
 			if err != nil {
 				return nil, WrapError(err)
 			}
@@ -215,59 +387,8 @@ func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config,
 	}, nil
 }
 
-func CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr **quic.Conn, config aTLS.Config, quicConfig *quic.Config) (http.RoundTripper, error) {
-	if _, isSyscallConn := conn.(syscall.Conn); !isSyscallConn {
-		SetDesiredBufferSizes(conn)
-	}
-	handshakeTimeout := config.HandshakeTimeout()
-	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, handshakeTimeout)
-	if quicTLSConfig, isQUICConfig := config.(Config); isQUICConfig {
-		return quicTLSConfig.CreatePacketTransport(conn, remoteAddr, quicConnPtr, quicConfig), nil
-	}
-	tlsConfig, err := config.STDConfig()
-	if err != nil {
-		return nil, err
-	}
-	return &http3.Transport{
-		TLSClientConfig: tlsConfig,
-		QUICConfig:      quicConfig,
-		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
-			quicConn, err := quic.DialEarly(ctx, conn, remoteAddr, tlsCfg, cfg)
-			if err != nil {
-				return nil, WrapError(err)
-			}
-			*quicConnPtr = quicConn
-			return quicConn, nil
-		},
-	}, nil
-}
-
-type ListenOptions struct {
-	DisableVersionNegotiationPackets bool
-	StatelessReset                   bool
-	PacketCodec                      quic.PacketCodec
-	PacketInterceptor                func(b []byte, addr net.Addr) bool
-}
-
-func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config) (Listener, error) {
-	return ListenWithOptions(conn, config, quicConfig, ListenOptions{})
-}
-
-func ListenWithOptions(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (Listener, error) {
-	if _, isSyscallConn := conn.(syscall.Conn); !isSyscallConn {
-		SetDesiredBufferSizes(conn)
-	}
-	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
-	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
-		listener, err := quicTLSConfig.Listen(conn, quicConfig)
-		return listener, WrapError(err)
-	}
-	tlsConfig, err := config.STDConfig()
-	if err != nil {
-		return nil, err
-	}
-	transport := quic.Transport{
+func newServerTransport(conn net.PacketConn, options ListenOptions) (*quic.Transport, error) {
+	transport := &quic.Transport{
 		Conn:                             conn,
 		DisableVersionNegotiationPackets: options.DisableVersionNegotiationPackets,
 		PacketCodec:                      options.PacketCodec,
@@ -276,48 +397,62 @@ func ListenWithOptions(conn net.PacketConn, config aTLS.ServerConfig, quicConfig
 	transport.SetSingleUse(true)
 	if options.StatelessReset {
 		transport.StatelessResetKey = new(quic.StatelessResetKey)
-		_, err = rand.Read(transport.StatelessResetKey[:])
+		_, err := rand.Read(transport.StatelessResetKey[:])
 		if err != nil {
 			return nil, err
 		}
+	}
+	return transport, nil
+}
+
+func Listen(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (Listener, error) {
+	conn = withSyscallPacketConn(conn)
+	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
+	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
+		listener, err := quicTLSConfig.Listen(conn, quicConfig, options)
+		return listener, WrapError(err)
+	}
+	tlsConfig, err := config.STDConfig()
+	if err != nil {
+		return nil, err
+	}
+	transport, err := newServerTransport(conn, options)
+	if err != nil {
+		return nil, err
 	}
 	listener, err := transport.Listen(tlsConfig, quicConfig)
-	return listener, WrapError(err)
-}
-
-func ListenEarly(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config) (EarlyListener, error) {
-	return ListenEarlyWithOptions(conn, config, quicConfig, ListenOptions{})
-}
-
-func ListenEarlyWithOptions(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (EarlyListener, error) {
-	if _, isSyscallConn := conn.(syscall.Conn); !isSyscallConn {
-		SetDesiredBufferSizes(conn)
+	if err != nil {
+		return nil, WrapError(err)
 	}
+	if options.Transport != nil {
+		*options.Transport = transport
+	}
+	return listener, nil
+}
+
+func ListenEarly(conn net.PacketConn, config aTLS.ServerConfig, quicConfig *quic.Config, options ListenOptions) (EarlyListener, error) {
+	conn = withSyscallPacketConn(conn)
 	quicConfig = quicConfigWithHandshakeTimeout(quicConfig, config.HandshakeTimeout())
 	if quicTLSConfig, isQUICConfig := config.(ServerConfig); isQUICConfig {
-		listener, err := quicTLSConfig.ListenEarly(conn, quicConfig)
+		listener, err := quicTLSConfig.ListenEarly(conn, quicConfig, options)
 		return listener, WrapError(err)
 	}
 	tlsConfig, err := config.STDConfig()
 	if err != nil {
 		return nil, err
 	}
-	transport := quic.Transport{
-		Conn:                             conn,
-		DisableVersionNegotiationPackets: options.DisableVersionNegotiationPackets,
-		PacketCodec:                      options.PacketCodec,
-		PacketInterceptor:                options.PacketInterceptor,
-	}
-	transport.SetSingleUse(true)
-	if options.StatelessReset {
-		transport.StatelessResetKey = new(quic.StatelessResetKey)
-		_, err = rand.Read(transport.StatelessResetKey[:])
-		if err != nil {
-			return nil, err
-		}
+	transport, err := newServerTransport(conn, options)
+	if err != nil {
+		return nil, err
 	}
 	listener, err := transport.ListenEarly(tlsConfig, quicConfig)
-	return listener, WrapError(err)
+	if err != nil {
+		return nil, WrapError(err)
+	}
+	if options.Transport != nil {
+		*options.Transport = transport
+	}
+	return listener, nil
 }
 
 func ConfigureHTTP3(config aTLS.ServerConfig) error {

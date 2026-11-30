@@ -179,9 +179,9 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 	}
 	var quicConn *quic.Conn
 	if c.zeroRTTHandshake {
-		quicConn, err = qtls.DialEarly(ctx, udpConn, c.tlsConfig, c.quicConfig)
+		quicConn, err = qtls.DialEarly(ctx, udpConn, c.tlsConfig, c.quicConfig, nil)
 	} else {
-		quicConn, err = qtls.Dial(ctx, udpConn, c.tlsConfig, c.quicConfig)
+		quicConn, err = qtls.Dial(ctx, udpConn, c.tlsConfig, c.quicConfig, nil)
 	}
 	if err != nil {
 		udpConn.Close()

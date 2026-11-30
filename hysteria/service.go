@@ -110,7 +110,7 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 	if s.xplusPassword != "" {
 		options.PacketCodec = NewXPlusCodec([]byte(s.xplusPassword))
 	}
-	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, options)
+	listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {
 		return err
 	}

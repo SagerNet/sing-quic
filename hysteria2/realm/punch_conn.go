@@ -5,14 +5,16 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-quic/hysteria2/internal/stun"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
 type PunchPacketEvent struct {
-	AttemptID string
-	From      netip.AddrPort
-	Type      byte
+	AttemptID  string
+	From       netip.AddrPort
+	PacketInfo quic.PacketInfo
+	Type       byte
 }
 
 type STUNPacketEvent struct {
@@ -22,22 +24,37 @@ type STUNPacketEvent struct {
 
 type PunchPacketConn struct {
 	net.PacketConn
+	transport  *quic.Transport
 	access     sync.RWMutex
 	attempts   map[string]PunchMetadata
 	events     chan PunchPacketEvent
 	stunEvents chan STUNPacketEvent
 }
 
-func NewPunchPacketConn(conn net.PacketConn, eventBuffer int) *PunchPacketConn {
+func NewPunchPacketConn(conn net.PacketConn) *PunchPacketConn {
 	return &PunchPacketConn{
 		PacketConn: conn,
 		attempts:   make(map[string]PunchMetadata),
-		events:     make(chan PunchPacketEvent, eventBuffer),
-		stunEvents: make(chan STUNPacketEvent, eventBuffer),
+		events:     make(chan PunchPacketEvent, eventBufferSize),
+		stunEvents: make(chan STUNPacketEvent, eventBufferSize),
 	}
 }
 
-func (c *PunchPacketConn) InterceptPacket(b []byte, addr net.Addr) bool {
+func (c *PunchPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if c.transport != nil {
+		return c.transport.WriteTo(b, addr)
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func (c *PunchPacketConn) WritePacket(b []byte, addr net.Addr, info quic.PacketInfo) (int, error) {
+	if c.transport != nil {
+		return c.transport.WritePacket(b, addr, info)
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+func (c *PunchPacketConn) InterceptPacket(b []byte, addr net.Addr, info quic.PacketInfo) bool {
 	if stun.IsMessage(b) {
 		message, decodeErr := stun.Decode(b)
 		address := M.SocksaddrFromNet(addr).Unwrap().AddrPort()
@@ -62,7 +79,7 @@ func (c *PunchPacketConn) InterceptPacket(b []byte, addr net.Addr) bool {
 		}
 		if from.IsValid() {
 			select {
-			case c.events <- PunchPacketEvent{AttemptID: attemptID, From: from, Type: packetType}:
+			case c.events <- PunchPacketEvent{AttemptID: attemptID, From: from, PacketInfo: info, Type: packetType}:
 			default:
 			}
 		}
@@ -89,8 +106,4 @@ func (c *PunchPacketConn) Events() <-chan PunchPacketEvent {
 
 func (c *PunchPacketConn) STUNEvents() <-chan STUNPacketEvent {
 	return c.stunEvents
-}
-
-func (c *PunchPacketConn) Upstream() any {
-	return c.PacketConn
 }
