@@ -22,10 +22,12 @@ import (
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	"github.com/sagernet/sing-quic/hysteria2/internal/protocol"
 	"github.com/sagernet/sing-quic/hysteria2/realm"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/portmap"
 	aTLS "github.com/sagernet/sing/common/tls"
 )
 
@@ -310,10 +312,17 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 }
 
 type realmFamilyConn struct {
-	family         string
-	ipv4           bool
-	conn           net.PacketConn
-	localAddresses []netip.AddrPort
+	family     string
+	ipv4       bool
+	conn       net.PacketConn
+	portMapper *portmap.Client
+}
+
+func (f *realmFamilyConn) Close() error {
+	if f.portMapper != nil {
+		return E.Errors(f.conn.Close(), f.portMapper.Close())
+	}
+	return f.conn.Close()
 }
 
 func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, error) {
@@ -321,50 +330,28 @@ func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, erro
 	if err != nil {
 		return nil, err
 	}
-	var (
-		portMapper   *realm.PortMapper
-		mappedFamily *realmFamilyConn
-	)
 	if c.realmOptions.PortMapping != nil {
-		for _, family := range families {
-			if !family.ipv4 {
-				continue
+		ipv4 := common.Find(families, func(family *realmFamilyConn) bool { return family.ipv4 })
+		if ipv4 != nil {
+			ipv4.portMapper, err = c.realmOptions.PortMapping.Start(ctx, c.logger, M.SocksaddrFromNet(ipv4.conn.LocalAddr()).Unwrap().AddrPort())
+			if ctx.Err() != nil {
+				for _, family := range families {
+					_ = family.Close()
+				}
+				return nil, ctx.Err()
 			}
-			// The mapping is established before STUN discovery: with the pinhole
-			// in place, in a double-NAT setup, the address STUN observes
-			// corresponds to a path whose inner leg goes through the static
-			// mapping rather than a filtered dynamic one.
-			mapper, mapErr := realm.NewPortMapper(ctx, c.logger, M.SocksaddrFromNet(family.conn.LocalAddr()).Port, *c.realmOptions.PortMapping)
-			if mapErr != nil {
-				c.logger.Warn(E.Cause(mapErr, "port mapping unavailable; continuing without it"))
-			} else {
-				portMapper = mapper
-				mappedFamily = family
+			if err != nil {
+				c.logger.Warn(E.Cause(err, "port mapping unavailable; continuing without it"))
 			}
-			break
 		}
-	}
-	mapperAdopted := false
-	if portMapper != nil {
-		defer func() {
-			if !mapperAdopted {
-				_ = portMapper.Close()
-			}
-		}()
 	}
 	surviving, localAddresses, err := c.realmDiscoverFamilies(ctx, families)
 	if err != nil {
 		return nil, err
 	}
-	if portMapper != nil && slices.Contains(surviving, mappedFamily) {
-		externalAddr := portMapper.ExternalAddr()
-		if !slices.Contains(localAddresses, externalAddr) {
-			localAddresses = append(localAddresses, externalAddr)
-		}
-	}
 	closeSurviving := func() {
 		for _, family := range surviving {
-			_ = family.conn.Close()
+			_ = family.Close()
 		}
 	}
 	localMetadata, err := realm.GeneratePunchMetadata()
@@ -384,17 +371,9 @@ func (c *Client) offerNewRealm(ctx context.Context) (*clientQUICConnection, erro
 	packetConn := winner.conn
 	peerAddr := M.SocksaddrFromNetIP(result.PeerAddr)
 	codec := c.packetCodec()
-	conn, err := c.authenticateAndWrap(ctx, packetConn, func(quicConnPtr **quic.Conn) (http.RoundTripper, error) {
+	return c.authenticateAndWrap(ctx, winner, func(quicConnPtr **quic.Conn) (http.RoundTripper, error) {
 		return qtls.CreatePacketTransport(packetConn, peerAddr.UDPAddr(), quicConnPtr, c.tlsConfig, c.quicConfig, codec)
 	})
-	if err != nil {
-		return nil, err
-	}
-	if winner == mappedFamily {
-		mapperAdopted = true
-		go portMapper.KeepAlive(conn.connDone)
-	}
-	return conn, nil
 }
 
 func (c *Client) realmOpenFamilies(ctx context.Context) ([]*realmFamilyConn, error) {
@@ -455,7 +434,7 @@ func (c *Client) realmDiscoverFamilies(ctx context.Context, families []*realmFam
 	stunServers, err := realm.ResolveSTUNServers(ctx, c.realmOptions.STUNServers, c.realmOptions.Resolver, needIPv4, needIPv6)
 	if err != nil {
 		for _, family := range families {
-			_ = family.conn.Close()
+			_ = family.Close()
 		}
 		return nil, nil, E.Cause(err, "resolve STUN servers")
 	}
@@ -487,12 +466,17 @@ func (c *Client) realmDiscoverFamilies(ctx context.Context, families []*realmFam
 		result := results[i]
 		if result.err != nil {
 			errs = append(errs, E.Cause(result.err, family.family))
-			_ = family.conn.Close()
+			_ = family.Close()
 			continue
 		}
-		family.localAddresses = result.addrs
 		surviving = append(surviving, family)
 		union = append(union, result.addrs...)
+		if family.portMapper != nil {
+			externalAddr := family.portMapper.Mapping().Address
+			if externalAddr.IsValid() && !slices.Contains(union, externalAddr) {
+				union = append(union, externalAddr)
+			}
+		}
 	}
 	if len(surviving) == 0 {
 		return nil, nil, E.Cause(E.Errors(errs...), "realm STUN discovery")
@@ -532,7 +516,7 @@ func (c *Client) realmRacePunch(
 		if result.err == nil {
 			for _, family := range families {
 				if family != result.family {
-					_ = family.conn.Close()
+					_ = family.Close()
 				}
 			}
 			return result.family, result.result, nil
@@ -540,7 +524,7 @@ func (c *Client) realmRacePunch(
 		errs = append(errs, E.Cause(result.err, result.family.family))
 	}
 	for _, family := range families {
-		_ = family.conn.Close()
+		_ = family.Close()
 	}
 	return nil, realm.PunchResult{}, E.Cause(E.Errors(errs...), "realm punch")
 }

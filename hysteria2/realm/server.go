@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -15,6 +16,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/common/portmap"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -40,24 +42,33 @@ type Options struct {
 	PortMapping *PortMappingOptions
 }
 
+type addressDiscovery struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	ready   chan struct{}
+	flight  singleflight.Group
+	servers []netip.AddrPort
+}
+
 type Server struct {
 	options       Options
 	controlClient *ControlClient
 	punchConn     *PunchPacketConn
 	puncher       *ServerPuncher
-	portMapper    *PortMapper
+	ctx           context.Context
 	cancel        context.CancelFunc
 	done          chan struct{}
-	resetSignal   chan struct{}
+	resetSignal   chan *addressDiscovery
+
+	mappingRoute portmap.Route
+	mappingRetry <-chan time.Time
+	portMapper   atomic.Pointer[portmap.Client]
 
 	addressAccess          sync.RWMutex
 	addresses              []netip.AddrPort
 	addressesAt            time.Time
 	lastPublishedAddresses []netip.AddrPort
-	connectFlight          singleflight.Group
-
-	stunServerAccess sync.Mutex
-	stunServers      []netip.AddrPort
+	discovery              *addressDiscovery
 
 	sessionAccess sync.Mutex
 	sessionID     string
@@ -88,23 +99,25 @@ func NewServer(options Options) (*Server, error) {
 		options:       options,
 		controlClient: controlClient,
 		done:          make(chan struct{}),
-		resetSignal:   make(chan struct{}, 1),
+		resetSignal:   make(chan *addressDiscovery, 1),
 	}, nil
 }
 
 func (s *Server) Start(ctx context.Context, punchConn *PunchPacketConn, transport *quic.Transport) {
 	punchConn.transport = transport
 	s.punchConn = punchConn
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.puncher = NewServerPuncher(runCtx, punchConn)
-	go s.run(runCtx)
+	s.addressAccess.Lock()
+	s.ctx, s.cancel = context.WithCancel(ctx)
+	s.addressAccess.Unlock()
+	s.puncher = NewServerPuncher(s.ctx, punchConn)
 	s.Reset()
+	go s.run(s.ctx)
 }
 
 func (s *Server) Close() error {
 	if s.cancel != nil {
 		s.cancel()
+		<-s.done
 	}
 	if s.puncher != nil {
 		s.puncher.Close()
@@ -122,25 +135,15 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) run(ctx context.Context) {
-	if s.options.PortMapping != nil {
-		// The mapping is established before the first STUN discovery: with the
-		// pinhole in place, in a double-NAT setup, the address STUN observes
-		// corresponds to a path whose inner leg goes through the static mapping
-		// rather than a filtered dynamic one.
-		mapper, err := NewPortMapper(ctx, s.options.Logger, M.SocksaddrFromNet(s.punchConn.LocalAddr()).Port, *s.options.PortMapping)
-		if err != nil {
-			s.options.Logger.Warn(E.Cause(err, "port mapping unavailable; continuing without it"))
-		} else {
-			s.portMapper = mapper
-			go mapper.KeepAlive(ctx.Done())
-		}
-	}
 	eventStreamDone := make(chan struct{})
 	go func() {
 		defer close(eventStreamDone)
 		s.runEventStream(ctx)
 	}()
 	defer func() {
+		if mapper := s.portMapper.Swap(nil); mapper != nil {
+			mapper.Close()
+		}
 		<-eventStreamDone
 		close(s.done)
 	}()
@@ -150,12 +153,15 @@ func (s *Server) run(ctx context.Context) {
 	}
 	heartbeatTimer := time.NewTimer(heartbeatInterval)
 	defer heartbeatTimer.Stop()
+	heartbeatCtx := ctx
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.mappingRetry:
+			s.startPortMapping(heartbeatCtx)
 		case <-heartbeatTimer.C:
-			s.handleHeartbeat(ctx)
+			s.handleHeartbeat(heartbeatCtx)
 			s.sessionAccess.Lock()
 			heartbeatInterval = time.Duration(s.ttl/2) * time.Second
 			s.sessionAccess.Unlock()
@@ -163,8 +169,9 @@ func (s *Server) run(ctx context.Context) {
 				heartbeatInterval = time.Second
 			}
 			heartbeatTimer.Reset(heartbeatInterval)
-		case <-s.resetSignal:
-			s.handleReset(ctx)
+		case discovery := <-s.resetSignal:
+			heartbeatCtx = discovery.ctx
+			s.handleReset(discovery)
 			if !heartbeatTimer.Stop() {
 				select {
 				case <-heartbeatTimer.C:
@@ -244,23 +251,8 @@ func (s *Server) readEvents(ctx context.Context, stream *EventStream, streamDone
 			})
 		}
 		metadata := event.PunchMetadata
+		go s.postConnectResponse(metadata)
 		go func() {
-			freshAddresses, stunErr := s.connectAddresses(ctx)
-			if stunErr != nil {
-				s.options.Logger.Warn(E.Cause(stunErr, "connect STUN failed; using last-known addresses"))
-			}
-			s.sessionAccess.Lock()
-			sessionID := s.sessionID
-			s.sessionAccess.Unlock()
-			if sessionID != "" && len(freshAddresses) > 0 {
-				postCtx, postCancel := context.WithTimeout(ctx, 4*time.Second)
-				nonceHex := hex.EncodeToString(metadata.Nonce[:])
-				postErr := s.controlClient.ConnectResponse(postCtx, s.options.RealmID, sessionID, nonceHex, freshAddresses)
-				postCancel()
-				if postErr != nil {
-					s.options.Logger.Warn(E.Cause(postErr, "connect response post"))
-				}
-			}
 			result, punchErr := s.puncher.Respond(ctx, generateAttemptID(), peerAddresses, metadata)
 			if punchErr != nil {
 				if !E.IsClosedOrCanceled(punchErr) {
@@ -273,15 +265,47 @@ func (s *Server) readEvents(ctx context.Context, stream *EventStream, streamDone
 	}
 }
 
+func (s *Server) postConnectResponse(metadata PunchMetadata) {
+	s.addressAccess.RLock()
+	discovery := s.discovery
+	s.addressAccess.RUnlock()
+	select {
+	case <-discovery.ctx.Done():
+		return
+	case <-discovery.ready:
+	}
+	addresses, err := s.connectAddresses(discovery)
+	if discovery.ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		s.options.Logger.Warn(E.Cause(err, "connect STUN failed; using last-known addresses"))
+	}
+	s.sessionAccess.Lock()
+	sessionID := s.sessionID
+	s.sessionAccess.Unlock()
+	if sessionID == "" || len(addresses) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(discovery.ctx, 4*time.Second)
+	defer cancel()
+	nonceHex := hex.EncodeToString(metadata.Nonce[:])
+	err = s.controlClient.ConnectResponse(ctx, s.options.RealmID, sessionID, nonceHex, addresses)
+	if err != nil && discovery.ctx.Err() == nil {
+		s.options.Logger.Warn(E.Cause(err, "connect response post"))
+	}
+}
+
 func (s *Server) mergeMappedAddress(addresses []netip.AddrPort) []netip.AddrPort {
-	if s.portMapper == nil {
+	mapper := s.portMapper.Load()
+	if mapper == nil {
 		return addresses
 	}
-	externalAddr := s.portMapper.ExternalAddr()
+	externalAddr := mapper.Mapping().Address
 	if !externalAddr.IsValid() || slices.Contains(addresses, externalAddr) {
 		return addresses
 	}
-	return append(addresses, externalAddr)
+	return append(slices.Clip(addresses), externalAddr)
 }
 
 func (s *Server) cachedAddresses() []netip.AddrPort {
@@ -293,42 +317,35 @@ func (s *Server) cachedAddresses() []netip.AddrPort {
 	return slices.Clone(s.addresses)
 }
 
-func (s *Server) resolvedSTUNServers(ctx context.Context) ([]netip.AddrPort, error) {
-	s.stunServerAccess.Lock()
-	defer s.stunServerAccess.Unlock()
-	if s.stunServers != nil {
-		return s.stunServers, nil
-	}
-	resolved, err := ResolveSTUNServers(ctx, s.options.STUNServers, s.options.Resolver, s.options.IPVersion != 6, s.options.IPVersion != 4)
-	if err != nil {
-		return nil, err
-	}
-	s.stunServers = resolved
-	return resolved, nil
-}
-
-func (s *Server) connectAddresses(ctx context.Context) ([]netip.AddrPort, error) {
+func (s *Server) connectAddresses(discovery *addressDiscovery) ([]netip.AddrPort, error) {
+	ctx := discovery.ctx
 	cached := s.cachedAddresses()
 	if cached != nil {
 		return s.mergeMappedAddress(cached), nil
 	}
-	value, err, _ := s.connectFlight.Do("stun", func() (any, error) {
+	value, err, _ := discovery.flight.Do("stun", func() (any, error) {
 		recheck := s.cachedAddresses()
 		if recheck != nil {
 			return recheck, nil
 		}
-		servers, resolveErr := s.resolvedSTUNServers(ctx)
-		if resolveErr != nil {
-			return nil, resolveErr
+		if discovery.servers == nil {
+			servers, resolveErr := ResolveSTUNServers(ctx, s.options.STUNServers, s.options.Resolver, s.options.IPVersion != 6, s.options.IPVersion != 4)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			discovery.servers = servers
 		}
-		fresh, discoverErr := DiscoverDemuxed(ctx, s.punchConn, servers)
+		fresh, discoverErr := DiscoverDemuxed(ctx, s.punchConn, discovery.servers)
 		if discoverErr != nil {
 			return nil, discoverErr
 		}
 		s.addressAccess.Lock()
+		defer s.addressAccess.Unlock()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		s.addresses = slices.Clone(fresh)
 		s.addressesAt = time.Now()
-		s.addressAccess.Unlock()
 		return fresh, nil
 	})
 	if err != nil {
@@ -389,18 +406,49 @@ func (s *Server) handleHeartbeat(ctx context.Context) {
 
 // Reset coalesces network-change notifications; multiple calls in quick succession collapse into one re-discovery.
 func (s *Server) Reset() {
-	select {
-	case s.resetSignal <- struct{}{}:
-	default:
+	s.addressAccess.Lock()
+	defer s.addressAccess.Unlock()
+	if s.ctx == nil || s.ctx.Err() != nil || len(s.resetSignal) != 0 {
+		return
 	}
+	if s.discovery != nil {
+		s.discovery.cancel()
+	}
+	discovery := &addressDiscovery{ready: make(chan struct{})}
+	discovery.ctx, discovery.cancel = context.WithCancel(s.ctx)
+	s.discovery = discovery
+	s.resetSignal <- discovery
 }
 
-func (s *Server) handleReset(ctx context.Context) {
+func (s *Server) handleReset(discovery *addressDiscovery) {
 	s.options.Logger.Info("network reset, re-discovering")
+	ctx := discovery.ctx
+	previous := s.mappingRoute
+	if s.options.PortMapping != nil {
+		if mapper := s.portMapper.Swap(nil); mapper != nil {
+			mapper.Close()
+		}
+		if mapper := s.startPortMapping(ctx); mapper != nil {
+			err := mapper.WaitInitial(ctx)
+			if err != nil && ctx.Err() == nil {
+				s.options.Logger.Warn(E.Cause(err, "port mapping unavailable; continuing without it"))
+			}
+		}
+	}
 	s.addressAccess.Lock()
+	if s.mappingRoute != previous {
+		s.addresses = nil
+	}
 	s.addressesAt = time.Time{}
 	s.addressAccess.Unlock()
-	_, err := s.connectAddresses(ctx)
+	close(discovery.ready)
+	if ctx.Err() != nil {
+		return
+	}
+	_, err := s.connectAddresses(discovery)
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil {
 		s.options.Logger.Warn(E.Cause(err, "STUN re-discovery on reset"))
 		return
@@ -413,6 +461,22 @@ func (s *Server) handleReset(ctx context.Context) {
 		return
 	}
 	s.handleHeartbeat(ctx)
+}
+
+func (s *Server) startPortMapping(ctx context.Context) *portmap.Client {
+	s.mappingRetry = nil
+	local := M.SocksaddrFromNet(s.punchConn.LocalAddr()).Unwrap().AddrPort()
+	mapper, route, err := s.options.PortMapping.start(ctx, s.options.Logger, local)
+	s.mappingRoute = route
+	if err != nil {
+		if ctx.Err() == nil {
+			s.options.Logger.Warn(E.Cause(err, "start port mapping"))
+			s.mappingRetry = time.After(time.Minute)
+		}
+		return nil
+	}
+	s.portMapper.Store(mapper)
+	return mapper
 }
 
 func (s *Server) reRegister(ctx context.Context) {

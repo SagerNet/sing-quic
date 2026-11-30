@@ -3,133 +3,106 @@ package realm
 import (
 	"context"
 	"net/netip"
-	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-
-	"github.com/libp2p/go-nat"
-)
-
-const (
-	defaultPortMappingTimeout  = 10 * time.Second
-	defaultPortMappingLifetime = 10 * time.Minute
-	portMappingDescription     = "hysteria-realm"
-	portMappingProtocol        = "udp"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/portmap"
 )
 
 type PortMappingOptions struct {
-	Timeout  time.Duration
-	Lifetime time.Duration
+	Timeout          time.Duration
+	Lifetime         time.Duration
+	Interfaces       func(ctx context.Context) (interfaces []control.Interface, preferred *control.Interface, err error)
+	GatewayAddresses func(ctx context.Context, interfaceIndex int) ([]netip.Addr, error)
+	BindDialer       func(interfaceName string, interfaceIndex int, local netip.Addr) N.Dialer
 }
 
-type PortMapper struct {
-	gateway      nat.NAT
-	logger       logger.Logger
-	internalPort int
-	timeout      time.Duration
-	lifetime     time.Duration
-
-	access       sync.Mutex
-	externalAddr netip.AddrPort
-}
-
-func NewPortMapper(ctx context.Context, logger logger.Logger, internalPort uint16, options PortMappingOptions) (*PortMapper, error) {
-	if internalPort == 0 {
-		return nil, E.New("invalid internal port")
-	}
-	timeout := options.Timeout
-	if timeout <= 0 {
-		timeout = defaultPortMappingTimeout
-	}
-	lifetime := options.Lifetime
-	if lifetime <= 0 {
-		lifetime = defaultPortMappingLifetime
-	}
-	discoverCtx, cancel := context.WithTimeout(ctx, timeout)
-	gateway, err := nat.DiscoverGateway(discoverCtx)
-	cancel()
-	if err != nil {
-		return nil, E.Cause(err, "discover gateway")
-	}
-	mapper := &PortMapper{
-		gateway:      gateway,
-		logger:       logger,
-		internalPort: int(internalPort),
-		timeout:      timeout,
-		lifetime:     lifetime,
-	}
-	_, err = mapper.Renew(ctx)
+func (o PortMappingOptions) Start(ctx context.Context, logger logger.Logger, local netip.AddrPort) (*portmap.Client, error) {
+	client, _, err := o.start(ctx, logger, local)
 	if err != nil {
 		return nil, err
 	}
-	logger.Info("port mapping added via ", gateway.Type(), ", external address: ", mapper.ExternalAddr())
-	return mapper, nil
-}
-
-func (m *PortMapper) Renew(ctx context.Context) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
-	defer cancel()
-	externalPort, err := m.gateway.AddPortMapping(ctx, portMappingProtocol, m.internalPort, portMappingDescription, m.lifetime)
+	err = client.WaitInitial(ctx)
 	if err != nil {
-		return false, E.Cause(err, "add port mapping")
+		client.Close()
+		return nil, err
 	}
-	externalIP, err := m.gateway.GetExternalAddress()
+	return client, nil
+}
+
+func (o PortMappingOptions) route(ctx context.Context, local netip.AddrPort) (portmap.Route, error) {
+	if local.Port() == 0 {
+		return portmap.Route{}, E.New("invalid internal port")
+	}
+	var (
+		interfaces []control.Interface
+		preferred  *control.Interface
+		err        error
+	)
+	if o.Interfaces != nil {
+		interfaces, preferred, err = o.Interfaces(ctx)
+	} else {
+		interfaces, err = control.Interfaces()
+	}
 	if err != nil {
-		return false, E.Cause(err, "get external address")
+		return portmap.Route{}, E.Cause(err, "list network interfaces")
 	}
-	address, valid := netip.AddrFromSlice(externalIP)
-	if !valid || address.IsUnspecified() || address.IsLoopback() {
-		return false, E.New("gateway returned unusable external address: ", externalIP.String())
-	}
-	externalAddr := netip.AddrPortFrom(address.Unmap(), uint16(externalPort))
-	m.access.Lock()
-	changed := externalAddr != m.externalAddr
-	m.externalAddr = externalAddr
-	m.access.Unlock()
-	return changed, nil
-}
-
-func (m *PortMapper) ExternalAddr() netip.AddrPort {
-	m.access.Lock()
-	defer m.access.Unlock()
-	return m.externalAddr
-}
-
-func (m *PortMapper) KeepAlive(done <-chan struct{}) {
-	ticker := time.NewTicker(m.lifetime / 2)
-	defer ticker.Stop()
-	failing := false
-	for {
-		select {
-		case <-done:
-			err := m.Close()
-			if err != nil {
-				m.logger.Debug(E.Cause(err, "remove port mapping"))
-			}
-			return
-		case <-ticker.C:
-			changed, err := m.Renew(context.Background())
-			if err != nil {
-				if !failing {
-					failing = true
-					m.logger.Warn(E.Cause(err, "renew port mapping"))
-				}
-				continue
-			}
-			if failing {
-				failing = false
-				m.logger.Info("port mapping recovered, external address: ", m.ExternalAddr())
-			} else if changed {
-				m.logger.Info("port mapping external address changed: ", m.ExternalAddr())
+	if address := local.Addr().Unmap(); !address.IsUnspecified() {
+		var bound []control.Interface
+		for _, iif := range interfaces {
+			iif.Addresses = common.Filter(iif.Addresses, func(prefix netip.Prefix) bool {
+				return prefix.Addr() == address
+			})
+			if len(iif.Addresses) != 0 {
+				bound = append(bound, iif)
 			}
 		}
+		interfaces = bound
 	}
+	if o.GatewayAddresses == nil {
+		o.GatewayAddresses = func(ctx context.Context, index int) ([]netip.Addr, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return control.GatewayAddresses(index), nil
+		}
+	}
+	return portmap.SelectGateway(ctx, interfaces, preferred, local.Port(), o.GatewayAddresses)
 }
 
-func (m *PortMapper) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
-	defer cancel()
-	return m.gateway.DeletePortMapping(ctx, portMappingProtocol, m.internalPort)
+func (o PortMappingOptions) start(ctx context.Context, logger logger.Logger, local netip.AddrPort) (*portmap.Client, portmap.Route, error) {
+	route, err := o.route(ctx, local)
+	if err != nil {
+		return nil, portmap.Route{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, route, err
+	}
+	if o.Lifetime <= 0 {
+		o.Lifetime = 10 * time.Minute
+	}
+	var dialer N.Dialer
+	if o.BindDialer != nil {
+		dialer = o.BindDialer(route.InterfaceName, route.InterfaceIndex, route.Local.Addr())
+	}
+	client := portmap.NewClient(portmap.Options{
+		Context:     context.WithoutCancel(ctx),
+		Logger:      logger,
+		Local:       route.Local,
+		Gateway:     route.Gateway,
+		Dialer:      dialer,
+		Multicast:   true,
+		Description: "hysteria-realm",
+		Timeout:     o.Timeout,
+		Lifetime:    o.Lifetime,
+	})
+	err = client.Start()
+	if err != nil {
+		return nil, route, err
+	}
+	return client, route, nil
 }
