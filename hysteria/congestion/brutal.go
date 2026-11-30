@@ -79,9 +79,7 @@ func (b *BrutalSender) GetCongestionWindow() congestion.ByteCount {
 func (b *BrutalSender) OnPacketSent(sentTime monotime.Time, bytesInFlight congestion.ByteCount,
 	packetNumber congestion.PacketNumber, bytes congestion.ByteCount, isRetransmittable bool,
 ) {
-	if isRetransmittable {
-		b.pacer.SentPacket(sentTime, bytes)
-	}
+	b.pacer.SentPacket(sentTime, bytes)
 }
 
 func (b *BrutalSender) OnPacketAcked(number congestion.PacketNumber, ackedBytes congestion.ByteCount,
