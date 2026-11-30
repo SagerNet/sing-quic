@@ -248,14 +248,7 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 			currentCtx = dialCtx
 			firstDial = false
 		}
-		udpConn, err := c.dialer.DialContext(currentCtx, "udp", serverAddr)
-		if err != nil {
-			return nil, err
-		}
-		if c.xplusPassword == "" {
-			return udpConn, nil
-		}
-		return NewXPlusClientConn(udpConn, []byte(c.xplusPassword)), nil
+		return c.dialer.DialContext(currentCtx, "udp", serverAddr)
 	}
 	var (
 		rawConn net.Conn
@@ -272,7 +265,11 @@ func (c *Client) offerNew(ctx context.Context) (*clientQUICConnection, error) {
 			return nil, err
 		}
 	}
-	quicConn, err := qtls.Dial(ctx, rawConn, c.tlsConfig, c.quicConfig)
+	var codec quic.PacketCodec
+	if c.xplusPassword != "" {
+		codec = NewXPlusCodec([]byte(c.xplusPassword))
+	}
+	quicConn, err := qtls.Dial(ctx, rawConn, c.tlsConfig, c.quicConfig, codec)
 	if err != nil {
 		rawConn.Close()
 		return nil, err

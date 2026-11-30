@@ -169,20 +169,21 @@ func (s *Service[U]) Start(conn net.PacketConn) error {
 	}
 	options.DisableVersionNegotiationPackets = options.PacketCodec != nil
 	options.StatelessReset = options.PacketCodec == nil
+	var (
+		transport *quic.Transport
+		punchConn *realm.PunchPacketConn
+	)
 	if s.realmServer != nil {
-		var punchConn *realm.PunchPacketConn
-		punchConn, err = s.realmServer.Start(s.ctx, conn)
-		if err != nil {
-			return E.Cause(err, "start realm server")
-		}
+		punchConn = realm.NewPunchPacketConn(conn)
 		options.PacketInterceptor = punchConn.InterceptPacket
+		options.Transport = &transport
 	}
-	listener, err := qtls.ListenWithOptions(conn, s.tlsConfig, s.quicConfig, options)
+	listener, err := qtls.Listen(conn, s.tlsConfig, s.quicConfig, options)
 	if err != nil {
-		if s.realmServer != nil {
-			return E.Errors(err, s.realmServer.Close())
-		}
 		return err
+	}
+	if s.realmServer != nil {
+		s.realmServer.Start(s.ctx, punchConn, transport)
 	}
 	s.quicListener = listener
 	go s.loopConnections(listener)

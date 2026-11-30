@@ -4,13 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"net"
 	"net/http"
 	"net/netip"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -92,15 +92,14 @@ func NewServer(options Options) (*Server, error) {
 	}, nil
 }
 
-func (s *Server) Start(ctx context.Context, conn net.PacketConn) (*PunchPacketConn, error) {
-	punchConn := NewPunchPacketConn(conn, eventBufferSize)
+func (s *Server) Start(ctx context.Context, punchConn *PunchPacketConn, transport *quic.Transport) {
+	punchConn.transport = transport
 	s.punchConn = punchConn
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 	s.puncher = NewServerPuncher(runCtx, punchConn)
 	go s.run(runCtx)
 	s.Reset()
-	return punchConn, nil
 }
 
 func (s *Server) Close() error {

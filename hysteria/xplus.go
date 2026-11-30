@@ -2,16 +2,19 @@ package hysteria
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"math/rand"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/sagernet/sing/common"
+	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing/common/buf"
 )
 
 const xplusSaltLen = 16
+
+var _ quic.PacketCodec = (*XPlusCodec)(nil)
 
 type XPlusCodec struct {
 	key        []byte
@@ -34,10 +37,7 @@ func (c *XPlusCodec) Encode(b []byte, write func(datagram []byte) error) error {
 	_, _ = c.rand.Read(salt)
 	c.randAccess.Unlock()
 	key := sha256.Sum256(append(c.key, salt...))
-	data := buffer.Extend(len(b))
-	for i := range b {
-		data[i] = b[i] ^ key[i%sha256.Size]
-	}
+	xplusXOR(buffer.Extend(len(b)), b, &key)
 	return write(buffer.Bytes())
 }
 
@@ -47,61 +47,25 @@ func (c *XPlusCodec) Decode(b []byte, _ net.Addr) ([]byte, bool) {
 	}
 	key := sha256.Sum256(append(c.key, b[:xplusSaltLen]...))
 	data := b[xplusSaltLen:]
-	for i := range data {
-		data[i] ^= key[i%sha256.Size]
-	}
+	xplusXOR(data, data, &key)
 	return data, true
 }
 
-func NewXPlusClientConn(conn net.Conn, key []byte) net.Conn {
-	return &XPlusClientConn{
-		Conn: conn,
-		key:  key[:len(key):len(key)],
-		rand: rand.New(rand.NewSource(time.Now().UnixNano())),
-	}
+func (c *XPlusCodec) Overhead() int {
+	return xplusSaltLen
 }
 
-type XPlusClientConn struct {
-	net.Conn
-	key        []byte
-	randAccess sync.Mutex
-	rand       *rand.Rand
+func (c *XPlusCodec) MaxDatagramSize() int {
+	return 0
 }
 
-func (c *XPlusClientConn) Read(p []byte) (n int, err error) {
-	n, err = c.Conn.Read(p)
-	if err != nil {
-		return
-	} else if n < xplusSaltLen {
-		n = 0
-		return
-	}
-	key := sha256.Sum256(append(c.key, p[:xplusSaltLen]...))
-	for i := range n - xplusSaltLen {
-		p[i] = p[xplusSaltLen+i] ^ key[i%sha256.Size]
-	}
-	n -= xplusSaltLen
-	return
+func (c *XPlusCodec) OneToOne() bool {
+	return true
 }
 
-func (c *XPlusClientConn) Write(p []byte) (n int, err error) {
-	buffer := buf.NewSize(len(p) + xplusSaltLen)
-	defer buffer.Release()
-	salt := buffer.Extend(xplusSaltLen)
-	c.randAccess.Lock()
-	_, _ = c.rand.Read(salt)
-	c.randAccess.Unlock()
-	key := sha256.Sum256(append(c.key, salt...))
-	for i := range p {
-		common.Must(buffer.WriteByte(p[i] ^ key[i%sha256.Size]))
+func xplusXOR(dst, src []byte, key *[sha256.Size]byte) {
+	for len(src) > 0 {
+		n := subtle.XORBytes(dst, src, key[:])
+		dst, src = dst[n:], src[n:]
 	}
-	_, err = c.Conn.Write(buffer.Bytes())
-	if err != nil {
-		return
-	}
-	return len(p), nil
-}
-
-func (c *XPlusClientConn) Upstream() any {
-	return c.Conn
 }
