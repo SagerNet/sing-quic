@@ -845,7 +845,7 @@ func (c *clientConn) Write(p []byte) (n int, err error) {
 		defer buffer.Release()
 		_, err = c.Stream.Write(buffer.Bytes())
 		if err != nil {
-			return
+			return 0, qtls.WrapError(err)
 		}
 		c.requestWritten = true
 		return len(p), nil
