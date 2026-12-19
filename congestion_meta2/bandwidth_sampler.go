@@ -203,6 +203,7 @@ func (m *maxAckHeightTracker) Update(
 		extraAcked: extraBytesAcked,
 		bytesAcked: m.aggregationEpochBytes,
 		timeDelta:  aggregationDelta,
+		round:      roundTripCount,
 	}
 	m.maxAckHeightFilter.Update(newEvent, roundTripCount)
 	return extraBytesAcked
