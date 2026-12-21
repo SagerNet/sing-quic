@@ -859,6 +859,10 @@ func (c *clientConn) RemoteAddr() net.Addr {
 	return M.Socksaddr{}
 }
 
+func (c *clientConn) NotifyClose(callback func()) {
+	context.AfterFunc(c.Stream.Context(), callback)
+}
+
 func (c *clientConn) Close() error {
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()

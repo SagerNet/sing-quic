@@ -467,6 +467,10 @@ func (c *clientConn) Write(b []byte) (n int, err error) {
 	return n, qtls.WrapError(err)
 }
 
+func (c *clientConn) NotifyClose(callback func()) {
+	context.AfterFunc(c.Stream.Context(), callback)
+}
+
 func (c *clientConn) Close() error {
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()
