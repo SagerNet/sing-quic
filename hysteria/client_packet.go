@@ -9,12 +9,11 @@ func (c *Client) loopMessages(conn *clientQUICConnection) {
 			conn.closeWithError(E.Cause(err, "receive message"))
 			return
 		}
-		go func() {
-			hErr := c.handleMessage(conn, message)
-			if hErr != nil {
-				conn.closeWithError(E.Cause(hErr, "handle message"))
-			}
-		}()
+		hErr := c.handleMessage(conn, message)
+		if hErr != nil {
+			conn.closeWithError(E.Cause(hErr, "handle message"))
+			return
+		}
 	}
 }
 
