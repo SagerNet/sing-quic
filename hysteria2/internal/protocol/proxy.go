@@ -143,7 +143,7 @@ func WriteTCPResponse(ok bool, msg string, payload []byte) *buf.Buffer {
 	}
 	WriteVString(buffer, msg[:msgLen])
 	WriteUVariant(buffer, uint64(paddingLen))
-	buffer.Extend(paddingLen)
+	common.Must(buffer.WriteZeroN(paddingLen))
 	buffer.Write(payload)
 	return buffer
 }
