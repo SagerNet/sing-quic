@@ -157,7 +157,11 @@ func newUDPPacketConn(ctx context.Context, quicConn *quic.Conn, udpStream bool, 
 func (c *udpPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
 	select {
 	case p := <-c.data:
-		_, err = buffer.ReadOnceFrom(p.data)
+		if p.data.Len() > buffer.FreeLen() {
+			err = io.ErrShortBuffer
+		} else {
+			_, err = buffer.Write(p.data.Bytes())
+		}
 		destination = p.destination
 		p.releaseMessage()
 		return
