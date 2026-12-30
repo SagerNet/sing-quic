@@ -361,6 +361,17 @@ func (c *serverConn) RemoteAddr() net.Addr {
 	return M.Socksaddr{}
 }
 
+// CloseWrite ends the sending direction only: the peer reads everything sent
+// before it and then the end of the stream, and what the peer still sends is
+// read on.
+func (c *serverConn) CloseWrite() error {
+	err := c.HandshakeSuccess()
+	if err != nil {
+		return qtls.WrapError(err)
+	}
+	return c.Stream.Close()
+}
+
 func (c *serverConn) Close() error {
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()
