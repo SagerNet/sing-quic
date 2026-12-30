@@ -204,6 +204,7 @@ func CreateTransport(conn net.Conn, quicConnPtr **quic.Conn, config aTLS.Config,
 		TLSClientConfig: tlsConfig,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			tlsCfg.ServerName = tlsConfig.ServerName
 			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
 			quicConn, err := quic.DialEarlyConn(ctx, conn, tlsCfg, cfg)
 			if err != nil {
@@ -232,6 +233,7 @@ func CreatePacketTransport(conn net.PacketConn, remoteAddr net.Addr, quicConnPtr
 		TLSClientConfig: tlsConfig,
 		QUICConfig:      quicConfig,
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			tlsCfg.ServerName = tlsConfig.ServerName
 			cfg = quicConfigWithHandshakeTimeout(cfg, handshakeTimeout)
 			quicConn, err := quic.DialEarly(ctx, conn, remoteAddr, tlsCfg, cfg)
 			if err != nil {
