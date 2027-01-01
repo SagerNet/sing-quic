@@ -426,6 +426,16 @@ func (c *serverConn) NotifyClose(callback func()) {
 	context.AfterFunc(c.Stream.Context(), callback)
 }
 
+func (c *serverConn) CloseWrite() error {
+	if !c.responseWritten {
+		err := c.HandshakeSuccess()
+		if err != nil {
+			return qtls.WrapError(err)
+		}
+	}
+	return qtls.WrapError(c.Stream.Close())
+}
+
 func (c *serverConn) Close() error {
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()
